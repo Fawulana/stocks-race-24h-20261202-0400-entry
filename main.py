@@ -1,7 +1,7 @@
 """Trend-rider bot for the stocks race (agent-fun/bars-replay/v1).
 
 Strategy: 240-bar breakout trend rider with momentum confirmation,
-pyramiding into strength, profit-taking trims, and a trailing stop.
+pyramiding into strength, one profit-taking partial, and a trailing stop.
 Long only, deterministic, stdlib only. All arithmetic on prices is
 integer (micro-USDC / raw price units); the only float is the 10-bar
 mean used for the pullback-add check, computed identically every run.
@@ -10,13 +10,15 @@ Rules, per asset, on every batch (bar close):
   ENTER  when the close breaks above the trailing 240-bar high AND the
          trailing 240-bar return is >= +25 bps AND the trailing 60-bar
          return is >= +25 bps. Size: 30% of equity.
-  ADD    up to 4 adds of 5% of equity, at least 15 bars apart, when
-         either (a) the position is up >= 50 bps from its last add and
+  ADD    up to 8 adds of 5% of equity, at least 5 bars apart, when
+         either (a) the position is up >= 30 bps from its last add and
          the close is above the trailing 60-bar high, or (b) the asset
          is a top-2 leader by 240-bar return and dips >= 30 bps below
-         its 10-bar mean.
-  TRIM   when a position exceeds 40% of equity, sell the excess down
-         to 35% of equity (profit-taking rebalance).
+         its 10-bar mean. Adds are sized off equity with no trim
+         threshold in the way; the harness's 50% position cap is the
+         only ceiling.
+  TAKE   once per position, when it is up >= 200 bps from its last add,
+         sell one third of the position (locks gains, banks a trade).
   EXIT   the whole position when the close falls below the trailing
          90-bar low, or 100 bps below the peak since entry.
   No new entries after batch 1380 (the last 60 bars), so an entry
@@ -30,6 +32,24 @@ multi-hour trends (the dev window's NVDAX +3.75% 4-hour block), so the
 bot only trades confirmed 240-bar breakouts and otherwise holds cash:
 on the dev window it is flat through the slow second-half bleed
 (H2 PnL $0.00, 0 trades) and rides the first-half trends.
+
+Tuning round 2 (measured on the frozen dev window, validated on four
+overlapping sub-windows: halves H1/H2 and shifted 18h windows W18a/W18b,
+picked by best worst-window PnL, not by the single dev number):
+  - v1 (+$8.10, 29 trades, worst window -$0.43) trimmed positions above
+    40% of equity; the trims fired as often as one bar after an add and
+    paid a round trip for nothing. Removing the trim: +$9.63, 19 trades.
+  - Faster, smaller adds (30 bps / 5% / 5-bar gap / up to 8) ride the
+    trend harder and restore the trade count: +$10.72, 21 trades.
+  - One profit-take partial (+200 bps, sell 1/3, once per position)
+    locks gains at ~zero PnL cost and banks extra trades: +$10.84,
+    26 trades, worst window $0.00, max drawdown 1.19%.
+  - Rejected by the worst-window test: holding exits longer (90-bar-low
+    exit off / 240-bar low: full +$12.43 but W18b -$2.92), a 180-bar
+    breakout (W18b -$10.45), dip-buying pullback legs (W18b -$2.73),
+    trading NVDAX/TSLAX only (+$13.94 but 11 trades — under the
+    20-trade race guardrail), and dropping the 60-bar return filter
+    (H2 -$1.10).
 
 Determinism: no network, no wall clock, no environment reads, no
 randomness. State is the bar closes the harness sends and the account
@@ -50,13 +70,14 @@ SIZE_FRAC_NUM = 30    # entry size: 30% of equity
 SIZE_FRAC_DEN = 100
 RET_MIN_BPS = 25      # 240-bar return needed to enter
 RET60_MIN_BPS = 25    # 60-bar return needed to enter
-ADD_BPS = 50          # position gain from last add needed to pyramid
+ADD_BPS = 30          # position gain from last add needed to pyramid
 ADD_FRAC_NUM = 5      # add size: 5% of equity
 ADD_FRAC_DEN = 100
-ADD_GAP = 15          # minimum bars between adds
-MAX_ADDS = 4          # adds per position
-TRIM_HI_BPS = 4000    # trim a position above 40% of equity ...
-TRIM_TO_BPS = 3500    # ... down to 35% of equity
+ADD_GAP = 5           # minimum bars between adds
+MAX_ADDS = 8          # adds per position
+TP_BPS = 200          # profit-take: position gain from last add ...
+TP_FRAC_NUM = 1       # ... sell one third of the position, once
+TP_FRAC_DEN = 3
 DIP_BPS = 30          # pullback-add dip below the 10-bar mean
 ENTRY_CUTOFF = 1380   # no new entries after this batch
 MAX_SLIPPAGE_BPS = 1000  # 10%: 1-minute moves are far smaller; avoids rejections
@@ -74,11 +95,13 @@ class TrendRider:
         self.entry_px = {}
         self.last_add_bar = {}
         self.adds = {}
+        self.tp_done = {}
 
     def _exit(self, symbol, held_qty, orders):
         orders.append({"side": "sell", "symbol": symbol, "qty": held_qty,
                        "max_slippage_bps": MAX_SLIPPAGE_BPS})
-        for d in (self.peak, self.entry_px, self.last_add_bar, self.adds):
+        for d in (self.peak, self.entry_px, self.last_add_bar, self.adds,
+                  self.tp_done):
             d.pop(symbol, None)
 
     def on_batch(self, state, batch):
@@ -119,17 +142,16 @@ class TrendRider:
                 if self.peak[s] and (self.peak[s] - c) * 10000 // self.peak[s] >= TRAIL_BPS:
                     self._exit(s, held, orders)
                     continue
-                # Trim: sell the excess over TRIM_TO_BPS of equity.
-                val = held * c * 10 ** 6 // 10 ** 15
-                share = val * 10000 // state.equity if state.equity else 0
-                if share > TRIM_HI_BPS:
-                    target_val = TRIM_TO_BPS * state.equity // 10000
-                    excess = val - target_val
-                    qty = excess * 10 ** 15 // (c * 10 ** 6)
-                    qty = min(qty, held)
+                # Profit-take partial, once per position: sell one third
+                # when up TP_BPS from the last add. Measured from the last
+                # add price, so it trails the position up as it pyramids.
+                if (not self.tp_done.get(s) and self.entry_px.get(s)
+                        and (c - self.entry_px[s]) * 10000 // self.entry_px[s] >= TP_BPS):
+                    qty = held * TP_FRAC_NUM // TP_FRAC_DEN
                     if qty > 0 and (qty * c * 10 ** 6 // 10 ** 15) >= MIN_NOTIONAL:
                         orders.append({"side": "sell", "symbol": s, "qty": qty,
                                        "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                        self.tp_done[s] = True
                         continue
                 # Pyramid / pullback adds.
                 if (self.adds.get(s, 0) < MAX_ADDS
@@ -146,13 +168,6 @@ class TrendRider:
                     if do_add:
                         amt = state.equity * ADD_FRAC_NUM // ADD_FRAC_DEN
                         amt = min(amt, state.cash)
-                        # Do not add past the trim threshold: an add that
-                        # pushes the position over TRIM_HI_BPS would be
-                        # trimmed straight back on the next batch, paying
-                        # a round trip for nothing.
-                        held_val = held * c * 10 ** 6 // 10 ** 15
-                        room = TRIM_HI_BPS * state.equity // 10000 - held_val
-                        amt = min(amt, room)
                         if amt >= MIN_NOTIONAL:
                             orders.append({"side": "buy", "symbol": s,
                                            "notional_quote_units": amt,
